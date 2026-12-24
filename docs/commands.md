@@ -76,6 +76,7 @@ carrier [GLOBAL-OPTIONS] run [OPTIONS] <image|image-id> [COMMAND...]
 - `--platform <PLATFORM>`: Target platform (e.g., linux/amd64, linux/arm64)
 - `--verbose`: Show verbose output (download progress, layer extraction, container setup details)
 - `-v, --volume <HOST:CONTAINER[:ro]>`: Bind mount a volume from host to container (can be used multiple times)
+  - On macOS, a single file must be on the same disk as Carrier's data. Editors that save by replacing the file break the link until the container is recreated; mount the directory to avoid this.
 - `-p, --publish <HOST_PORT:CONTAINER_PORT>`: Publish a container port to the host (can be used multiple times)
 - `-e, --env <KEY=VALUE>`: Set environment variable (can be used multiple times)
 
@@ -156,6 +157,14 @@ carrier run alpine cat /etc/os-release
 - Volume mounts for sharing data between host and container
 - Port mapping for exposing container services
 - Environment variable injection for runtime configuration
+
+**Foreground Mode on macOS:**
+- Output appears as it is produced, with stdout and stderr kept separate
+- Returns the container's exit code; 127 if the command is not found, 126 if it cannot be run
+- Only the container's output goes to stdout; download notices go to stderr unless `--verbose` is set
+- `-i` forwards your input; `-t` opens a terminal pane (Ctrl-Q ends the session)
+- Ctrl-C is passed to the container. If it keeps running, press Ctrl-C again to kill it
+- SIGTERM and SIGHUP are also passed on, and the container is killed if it is still running after 10 seconds
 
 **Detached Mode:**
 When running with `-d` or `--detach`:
@@ -299,6 +308,8 @@ carrier sh abc123 /bin/bash
 - Enters all container namespaces using nsenter
 - Supports interactive and non-interactive commands
 - Default command is /bin/sh if none specified
+- A shell on its own (`sh`, `bash`) gets an interactive terminal; for other full-screen programs such as `top` or `vi`, use `carrier terminal`
+- On macOS, returns the exit code of the command
 - Requires container to be running
 - Supports partial container ID matching
 
@@ -448,7 +459,7 @@ carrier logs [OPTIONS] <container-id>
 ```
 
 **Options:**
-- `-f, --follow`: Stream logs and wait for new lines.
+- `-f, --follow`: Stream logs and wait for new lines, until the container exits.
 - `--tail <N>`: Show only the last N lines before streaming or exiting.
 - `--timestamps`: Display RFC3339 timestamps for each line. If the line lacks a timestamp, a current-time stamp is added for display.
 - `--since <TIME|DURATION>`: Only show logs since the given time. Accepts RFC3339 (e.g., `2024-09-26T12:30:00Z`) or durations like `10m`, `2h`, `1d`. For lines without timestamps, a best-effort filter is applied using the log file's modification time.

@@ -120,11 +120,12 @@ DNS servers are automatically configured from the host system. To use custom DNS
 
 ### Port Mapping
 
-Port mapping support is planned for future releases:
 ```bash
-# Future feature - not yet implemented
-carrier run -p 8080:80 nginx
+carrier run -d -p 8080:80 nginx
+curl http://localhost:8080
 ```
+
+On macOS, connections are tunnelled into the container's VM. Published ports listen on all interfaces, so other machines on your network can reach them. Only TCP is supported.
 
 ## Technical Details
 

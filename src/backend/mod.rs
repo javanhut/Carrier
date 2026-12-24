@@ -37,6 +37,7 @@ pub fn needs_linux_runtime(cmd: &Commands) -> bool {
 /// macOS: run a container via the bundled VM (host builds the bundle, guest runs
 /// it). On Linux this is never called — `carrier run` uses the native runc path.
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_in_vm(
     image: String,
     command: Vec<String>,
@@ -44,8 +45,24 @@ pub async fn run_in_vm(
     tty: bool,
     detach: bool,
     name: Option<String>,
+    volumes: Vec<String>,
+    ports: Vec<String>,
+    env: Vec<String>,
+    verbose: bool,
 ) {
-    vm::run_in_vm(image, command, interactive, tty, detach, name).await;
+    vm::run_in_vm(
+        image,
+        command,
+        interactive,
+        tty,
+        detach,
+        name,
+        volumes,
+        ports,
+        env,
+        verbose,
+    )
+    .await;
 }
 
 /// Handle `carrier machine <action>`. macOS drives the bundled VM; on Linux

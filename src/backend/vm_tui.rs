@@ -4,8 +4,7 @@
 //! channel. Ctrl-Q ends the session (the run is ephemeral — the VM dies with
 //! this process).
 
-use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, RawFd};
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,51 +16,87 @@ use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType};
 use tui_term::widget::PseudoTerminal;
 
-pub fn session(fd: RawFd, title: &str) -> ! {
-    let result = run(fd, title);
-    ratatui::restore();
-    if let Err(e) = result {
-        eprintln!("carrier: terminal session: {e}");
-        std::process::exit(1);
-    }
-    std::process::exit(0);
+use super::vm;
+
+/// What the container has sent besides terminal output.
+#[derive(Default)]
+struct Outcome {
+    /// runc's message if the container could not start.
+    error: Vec<u8>,
+    exit: Option<Result<i32, String>>,
 }
 
-fn run(fd: RawFd, title: &str) -> std::io::Result<()> {
+/// Size of the pane's interior in a `cols` x `rows` terminal: minus the border.
+pub fn pane_size((cols, rows): (u16, u16)) -> (u16, u16) {
+    (
+        cols.saturating_sub(2).max(10),
+        rows.saturating_sub(2).max(3),
+    )
+}
+
+/// Show the session until the container exits, and return its exit code.
+pub fn session(stream: UnixStream, title: &str) -> Result<i32, String> {
+    let parser = Arc::new(Mutex::new(vt100::Parser::new(24, 80, 0)));
+    let outcome = Arc::new(Mutex::new(Outcome::default()));
+    let result = run(stream, title, &parser, &outcome);
+    ratatui::restore();
+
+    // The pane disappears with the alternate screen; leave its last contents
+    // behind, or a short command's output would never be seen.
+    let parser = parser.lock().unwrap();
+    let last = parser.screen().contents();
+    if !parser.screen().alternate_screen() && !last.trim().is_empty() {
+        println!("{}", last.trim_end());
+    }
+    result.map_err(|e| format!("terminal session: {e}"))?;
+    let mut outcome = outcome.lock().unwrap();
+    eprint!("{}", String::from_utf8_lossy(&outcome.error));
+    outcome.exit.take().unwrap_or(Ok(0)) // None: ended with Ctrl-Q
+}
+
+fn run(
+    mut stream: UnixStream,
+    title: &str,
+    parser: &Arc<Mutex<vt100::Parser>>,
+    outcome: &Arc<Mutex<Outcome>>,
+) -> std::io::Result<()> {
     let mut term = ratatui::init();
     let size = term.size()?;
-    // Pane interior = frame minus the border on each side.
-    let cols = size.width.saturating_sub(2).max(10);
-    let rows = size.height.saturating_sub(2).max(3);
+    let (cols, rows) = pane_size((size.width, size.height));
+    parser.lock().unwrap().screen_mut().set_size(rows, cols);
+    // The terminal may have been resized while the VM booted.
+    stream.write_all(&resize_message(cols, rows))?;
 
-    let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
-    stream.write_all(format!("run-t\n{cols} {rows}\n").as_bytes())?;
-
-    let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
     let dirty = Arc::new(AtomicBool::new(true));
     let done = Arc::new(AtomicBool::new(false));
 
-    // Guest -> emulator, in a thread (read blocks). EOF = container exited.
-    let mut reader = stream.try_clone()?;
+    // Guest -> emulator, in a thread (read blocks), until the container exits.
+    let mut reader = BufReader::new(stream.try_clone()?);
     {
-        let (parser, dirty, done) = (parser.clone(), dirty.clone(), done.clone());
+        let (parser, outcome) = (parser.clone(), outcome.clone());
+        let (dirty, done) = (dirty.clone(), done.clone());
         std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        parser.lock().unwrap().process(&buf[..n]);
+            let exit = loop {
+                match vm::read_exec_message(&mut reader) {
+                    Ok((vm::EXEC_STDOUT, output)) => {
+                        parser.lock().unwrap().process(&output);
                         dirty.store(true, Ordering::Relaxed);
                     }
+                    Ok((vm::EXEC_STDERR, message)) => {
+                        outcome.lock().unwrap().error.extend(message);
+                    }
+                    Ok((vm::EXEC_EXIT, code)) => break vm::exit_code(&code),
+                    Ok(_) => {}
+                    Err(e) => break Err(e),
                 }
-            }
-            done.store(true, Ordering::Relaxed);
+            };
+            outcome.lock().unwrap().exit = Some(exit);
+            done.store(true, Ordering::Release);
         });
     }
 
     let title = format!(" ⬢ {title} ");
-    while !done.load(Ordering::Relaxed) {
+    while !done.load(Ordering::Acquire) {
         if poll(Duration::from_millis(16))? {
             match read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -71,17 +106,18 @@ fn run(fd: RawFd, title: &str) -> std::io::Result<()> {
                         break;
                     }
                     if let Some(bytes) = encode_key(&key) {
-                        stream.write_all(&bytes)?;
+                        stream.write_all(&vm::exec_message(vm::EXEC_STDIN, &bytes))?;
                     }
                 }
                 Event::Resize(w, h) => {
-                    // ponytail: resizes the emulator pane only — the guest PTY
-                    // keeps its initial size (no in-band resize channel yet).
-                    let (c, r) = (w.saturating_sub(2).max(10), h.saturating_sub(2).max(3));
-                    parser.lock().unwrap().screen_mut().set_size(r, c);
+                    let (cols, rows) = pane_size((w, h));
+                    parser.lock().unwrap().screen_mut().set_size(rows, cols);
+                    stream.write_all(&resize_message(cols, rows))?;
                     dirty.store(true, Ordering::Relaxed);
                 }
-                Event::Paste(text) => stream.write_all(text.as_bytes())?,
+                Event::Paste(text) if !text.is_empty() => {
+                    stream.write_all(&vm::exec_message(vm::EXEC_STDIN, text.as_bytes()))?
+                }
                 _ => {}
             }
             dirty.store(true, Ordering::Relaxed);
@@ -106,6 +142,11 @@ fn run(fd: RawFd, title: &str) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn resize_message(cols: u16, rows: u16) -> Vec<u8> {
+    let size = [cols.to_be_bytes(), rows.to_be_bytes()].concat();
+    vm::exec_message(vm::EXEC_RESIZE, &size)
 }
 
 /// Terminal input encoding for the guest PTY: the common keys a shell, editor,

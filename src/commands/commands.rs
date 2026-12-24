@@ -1110,10 +1110,23 @@ pub async fn show_container_logs(
             "Following logs for container {} (press Ctrl+C to stop)...",
             short12(&full_container_id)
         );
+        let metadata_path = container_dir.join("metadata.json");
+        let has_exited = || {
+            std::fs::read_to_string(&metadata_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .is_none_or(|metadata| metadata["status"] == "exited")
+        };
         let mut reader = BufReader::new(file);
+        let mut exited = false;
         loop {
             let mut line = String::new();
             match reader.read_line(&mut line) {
+                Ok(0) if exited => break,
+                Ok(0) if has_exited() => {
+                    // Read once more: output may have landed before the exit.
+                    exited = true;
+                }
                 Ok(0) => {
                     // No new data; sleep briefly and retry
                     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1379,8 +1392,8 @@ fn show_container_details(
             };
 
             for line in &lines[start..] {
-                let display_line = if line.len() > 65 {
-                    format!("{}...", &line[..62])
+                let display_line = if line.chars().count() > 65 {
+                    format!("{}...", line.chars().take(62).collect::<String>())
                 } else {
                     line.to_string()
                 };
@@ -1610,7 +1623,9 @@ fn count_running_instances(
     Ok(count)
 }
 
-pub async fn pull_image(image_name: String, platform: Option<String>) {
+/// Pull an image. Unless `verbose`, stdout stays clean for the container's output
+/// and only an actual download is mentioned, on stderr.
+pub async fn pull_image(image_name: String, platform: Option<String>, verbose: bool) {
     // Initialize storage layout
     let storage = match StorageLayout::new() {
         Ok(s) => s,
@@ -1634,15 +1649,19 @@ pub async fn pull_image(image_name: String, platform: Option<String>) {
     };
 
     let registry = parsed_image.registry.as_deref().unwrap_or("docker.io");
-    println!("Pulling from {}", registry);
-    println!("Image: {}", parsed_image.image);
-    println!("Tag: {}", parsed_image.tag);
+    if verbose {
+        println!("Pulling from {}", registry);
+        println!("Image: {}", parsed_image.image);
+        println!("Tag: {}", parsed_image.tag);
+    }
 
     // Get auth token (try authenticated first, fall back to anonymous)
     let image_path = normalize_image_path(&parsed_image.image);
     let token = match get_authenticated_token(registry, &image_path).await {
         Ok(t) => {
-            println!("Successfully obtained auth token");
+            if verbose {
+                println!("Successfully obtained auth token");
+            }
             t
         }
         Err(e) => {
@@ -1654,7 +1673,9 @@ pub async fn pull_image(image_name: String, platform: Option<String>) {
     // Get manifest
     let manifest_json = match get_manifest_content(&parsed_image, &token).await {
         Ok(m) => {
-            println!("Successfully downloaded manifest");
+            if verbose {
+                println!("Successfully downloaded manifest");
+            }
             m
         }
         Err(e) => {
@@ -1664,13 +1685,12 @@ pub async fn pull_image(image_name: String, platform: Option<String>) {
     };
 
     // Parse manifest - handle both manifest list and single manifest
-    // Pull always shows verbose output since user explicitly requested pull
     let manifest = match parse_and_get_manifest(
         &manifest_json,
         &parsed_image,
         &token,
         platform.as_deref(),
-        true,
+        verbose,
     )
     .await
     {
@@ -1697,9 +1717,12 @@ pub async fn pull_image(image_name: String, platform: Option<String>) {
     }
     let manifest_to_save =
         serde_json::to_string(&manifest_json_obj).unwrap_or(manifest_json.clone());
-    // Download layers with progress using storage - always verbose for explicit pull
+    let cached = |digest: &str| storage.layer_exists(digest) || storage.blob_exists(digest);
+    if !verbose && !manifest.layers.iter().all(|l| cached(&l.digest)) {
+        eprintln!("Pulling {}:{}...", parsed_image.image, parsed_image.tag);
+    }
     if let Err(e) =
-        download_layers_with_storage(&manifest, &parsed_image, &token, &storage, true).await
+        download_layers_with_storage(&manifest, &parsed_image, &token, &storage, verbose).await
     {
         eprintln!("Failed to download layers: {}", e);
         return;
@@ -1710,13 +1733,15 @@ pub async fn pull_image(image_name: String, platform: Option<String>) {
         return;
     }
 
-    println!("\nImage {} pulled successfully!", image_name);
-    println!(
-        "Stored in: {}",
-        storage
-            .image_metadata_path(&parsed_image.image, &parsed_image.tag)
-            .display()
-    );
+    if verbose {
+        println!("\nImage {} pulled successfully!", image_name);
+        println!(
+            "Stored in: {}",
+            storage
+                .image_metadata_path(&parsed_image.image, &parsed_image.tag)
+                .display()
+        );
+    }
 }
 
 async fn get_manifest_content(
@@ -3041,7 +3066,7 @@ fn validate_container_path(path: &str, field: &str) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-fn parse_volume_spec(spec: &str) -> Result<(String, String, bool), Box<dyn std::error::Error>> {
+pub(crate) fn parse_volume_spec(spec: &str) -> Result<(String, String, bool), Box<dyn std::error::Error>> {
     let parts: Vec<&str> = spec.split(':').collect();
     if !(2..=3).contains(&parts.len()) || parts[0].is_empty() || parts[1].is_empty() {
         return Err(
@@ -3060,7 +3085,7 @@ fn parse_volume_spec(spec: &str) -> Result<(String, String, bool), Box<dyn std::
 }
 
 /// Parse a port mapping specification (host_port:container_port or host_port:container_port/protocol)
-fn parse_port_spec(spec: &str) -> Result<(u16, u16, String), Box<dyn std::error::Error>> {
+pub(crate) fn parse_port_spec(spec: &str) -> Result<(u16, u16, String), Box<dyn std::error::Error>> {
     let (host, container) = spec.split_once(':').ok_or_else(|| {
         format!("Invalid port mapping '{spec}'; expected HOST_PORT:CONTAINER_PORT[/tcp]")
     })?;
@@ -3112,7 +3137,7 @@ fn validate_environment_spec(spec: &str) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-fn validate_runtime_inputs(
+pub(crate) fn validate_runtime_inputs(
     volumes: &[String],
     ports: &[String],
     env: &[String],
@@ -3756,6 +3781,65 @@ mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom, Write};
 
+    fn store_test_image(storage: &StorageLayout, image: &str, digests: &[&str]) -> String {
+        let descriptor = |digest: &&str| Descriptor {
+            media_type: "application/octet-stream".into(),
+            size: 1,
+            digest: digest.to_string(),
+        };
+        let manifest = serde_json::to_string(&ManifestV2 {
+            schema_version: 2,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            config: descriptor(&digests[0]),
+            layers: digests[1..].iter().map(descriptor).collect(),
+        })
+        .unwrap();
+        for digest in digests {
+            storage.save_blob(digest, b"blob").unwrap();
+            std::fs::create_dir_all(storage.image_layer_path(digest)).unwrap();
+        }
+        let path = storage.image_metadata_path(image, "latest");
+        atomic_write(&path, manifest.as_bytes()).unwrap();
+        manifest
+    }
+
+    #[test]
+    fn removing_image_keeps_layers_shared_with_other_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageLayout {
+            base: dir.path().to_path_buf(),
+        };
+        let one = store_test_image(&storage, "one", &["sha256:c1", "sha256:base", "sha256:l1"]);
+        let two = store_test_image(&storage, "two", &["sha256:c2", "sha256:base", "sha256:l2"]);
+
+        remove_image(&storage, "one", "latest", &one, false);
+        for digest in ["sha256:c1", "sha256:l1"] {
+            assert!(!storage.blob_exists(digest) && !storage.layer_exists(digest));
+        }
+        for digest in ["sha256:c2", "sha256:base", "sha256:l2"] {
+            assert!(storage.blob_exists(digest) && storage.layer_exists(digest));
+        }
+
+        // The last user of the shared layer takes it along.
+        remove_image(&storage, "two", "latest", &two, false);
+        assert!(!storage.blob_exists("sha256:base") && !storage.layer_exists("sha256:base"));
+    }
+
+    #[test]
+    fn removing_image_keeps_layers_when_another_manifest_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageLayout {
+            base: dir.path().to_path_buf(),
+        };
+        let one = store_test_image(&storage, "one", &["sha256:c1", "sha256:l1"]);
+        let broken = storage.image_metadata_path("broken", "latest");
+        atomic_write(&broken, b"not json").unwrap();
+
+        remove_image(&storage, "one", "latest", &one, false);
+        assert!(!storage.image_metadata_path("one", "latest").exists());
+        assert!(storage.blob_exists("sha256:l1"));
+    }
+
     #[test]
     fn test_normalize_image_path() {
         assert_eq!(normalize_image_path("alpine"), "library/alpine");
@@ -4309,8 +4393,7 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
                                 let actual_status = if vm_backend {
                                     #[cfg(target_os = "macos")]
                                     let up = status == "running"
-                                        && crate::backend::vm::control_socket(&container_id)
-                                            .is_ok_and(|s| s.exists());
+                                        && crate::backend::vm::is_running(&container_id);
                                     #[cfg(not(target_os = "macos"))]
                                     let up = false;
                                     if up { status } else { "exited" }
@@ -4407,7 +4490,12 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
                                 let mut status_display = match actual_status {
                                     "created" => format!("Created"),
                                     "running" => format!("Up {}", created_display.clone()),
-                                    "exited" => format!("Exited (0) {}", created_display.clone()),
+                                    "exited" => match metadata["exit_code"].as_i64() {
+                                        Some(code) => {
+                                            format!("Exited ({}) {}", code, created_display)
+                                        }
+                                        None => format!("Exited {}", created_display),
+                                    },
                                     _ if actual_status.starts_with("Up") => {
                                         actual_status.to_string()
                                     }
@@ -4719,6 +4807,12 @@ pub async fn remove_item(item: String, force: bool, interactive: bool) {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if let Err(e) = crate::backend::vm::release_container(&container_path) {
+            eprintln!("Failed to remove container {}: {}", container_id, e);
+            return;
+        }
+
         // Unmount overlay if it's mounted
         let merged_dir = container_path.join("merged");
         if merged_dir.exists() {
@@ -4875,6 +4969,11 @@ pub async fn remove_all_stopped_containers(force: bool) {
 
         for (container_id, container_path) in containers_to_remove {
             let handle = tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "macos")]
+                if let Err(e) = crate::backend::vm::release_container(&container_path) {
+                    return Err((container_id, e));
+                }
+
                 // Unmount overlay if mounted
                 let merged_dir = container_path.join("merged");
                 if merged_dir.exists() {
@@ -5455,6 +5554,27 @@ fn find_image_by_id(
     Ok(None)
 }
 
+/// Config and layer digests referenced by every image in storage. Errors if any
+/// manifest can't be read, since its layers would otherwise look unused.
+fn referenced_digests(
+    storage: &StorageLayout,
+) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
+    let mut digests = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(storage.base.join("storage/overlay-images"))? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let manifest: ManifestV2 = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        digests.insert(manifest.config.digest);
+        digests.extend(manifest.layers.into_iter().map(|layer| layer.digest));
+    }
+    Ok(digests)
+}
+
 fn remove_image(
     storage: &StorageLayout,
     image: &str,
@@ -5515,8 +5635,22 @@ fn remove_image(
         return;
     }
 
-    // Remove layers (both extracted and cached blobs)
+    // This image's metadata is gone, so whatever is still referenced belongs to
+    // other images. If that can't be determined, leak blobs rather than break them.
+    let still_used = match referenced_digests(storage) {
+        Ok(digests) => digests,
+        Err(e) => {
+            eprintln!("Warning: keeping layers of {}:{}: {}", image, tag, e);
+            println!("Image {}:{} removed successfully", image, tag);
+            return;
+        }
+    };
+
+    // Remove unshared layers (both extracted and cached blobs)
     for digest in layers_to_remove {
+        if still_used.contains(&digest) {
+            continue;
+        }
         // Remove extracted layer
         let layer_path = storage.image_layer_path(&digest);
         if layer_path.exists() {

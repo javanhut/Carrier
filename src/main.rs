@@ -52,8 +52,20 @@ async fn main() {
             // macOS has no native runtime — route to the bundled VM.
             #[cfg(target_os = "macos")]
             {
-                let _ = (elevated, volumes, ports, env, platform, verbose);
-                backend::run_in_vm(image, command, interactive, tty, detach, name).await;
+                let _ = (elevated, platform);
+                backend::run_in_vm(
+                    image,
+                    command,
+                    interactive,
+                    tty,
+                    detach,
+                    name,
+                    volumes,
+                    ports,
+                    env,
+                    verbose || global_verbose,
+                )
+                .await;
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (interactive, tty);
@@ -108,7 +120,7 @@ async fn main() {
             }
         }
         Commands::Pull { image, platform } => {
-            pull_image(image, platform).await;
+            pull_image(image, platform, true).await;
         }
         Commands::Auth { username, registry } => {
             if let Err(e) = authenticate_registry(username, registry).await {
@@ -154,8 +166,7 @@ async fn main() {
         } => {
             #[cfg(target_os = "macos")]
             {
-                let _ = (force, timeout);
-                if let Err(e) = backend::vm::control(&container, "stop") {
+                if let Err(e) = backend::vm::stop(&container, force, timeout) {
                     eprintln!("Failed to stop container: {e}");
                     std::process::exit(1);
                 }
@@ -169,9 +180,12 @@ async fn main() {
         Commands::Shell { container, command } => {
             #[cfg(target_os = "macos")]
             {
-                if let Err(e) = backend::vm::exec(&container, command) {
-                    eprintln!("Failed to execute command: {e}");
-                    std::process::exit(1);
+                match backend::vm::exec(&container, command, false) {
+                    Ok(code) => std::process::exit(code),
+                    Err(e) => {
+                        eprintln!("Failed to execute command: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -183,9 +197,12 @@ async fn main() {
         Commands::Terminal { container, command } => {
             #[cfg(target_os = "macos")]
             {
-                if let Err(e) = backend::vm::exec(&container, command) {
-                    eprintln!("Failed to open terminal: {e}");
-                    std::process::exit(1);
+                match backend::vm::exec(&container, command, true) {
+                    Ok(code) => std::process::exit(code),
+                    Err(e) => {
+                        eprintln!("Failed to open terminal: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
             #[cfg(not(target_os = "macos"))]
