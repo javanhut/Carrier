@@ -49,6 +49,7 @@ fn validate_entry(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn whiteout_target(path: &Path) -> Option<(bool, std::path::PathBuf)> {
     let name = path.file_name()?.to_str()?;
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -61,6 +62,7 @@ fn whiteout_target(path: &Path) -> Option<(bool, std::path::PathBuf)> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn remove_path(path: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
@@ -73,7 +75,9 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
 }
 
 /// Apply an OCI layer on top of an existing root filesystem. Whiteout markers
-/// remove lower-layer paths and are never materialized in the result.
+/// remove lower-layer paths and are never materialized in the result. Only the VM
+/// backend merges layers; Linux mounts them as an overlay.
+#[cfg(any(target_os = "macos", test))]
 pub fn apply_layer_rootless(
     tar_gz_path: &Path,
     rootfs: &Path,

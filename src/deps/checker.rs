@@ -10,7 +10,6 @@ use std::path::Path;
 pub enum Category {
     Essential,
     Recommended,
-    Optional,
 }
 
 #[derive(Debug, Clone)]
@@ -35,35 +34,11 @@ impl CheckResult {
     pub fn is_ok(&self) -> bool {
         matches!(self, CheckResult::Ok { .. })
     }
-
-    pub fn is_error(&self) -> bool {
-        matches!(
-            self,
-            CheckResult::Missing { .. }
-                | CheckResult::Unavailable {
-                    reason: _,
-                    alternative: None
-                }
-        )
-    }
-
-    pub fn is_warning(&self) -> bool {
-        matches!(
-            self,
-            CheckResult::Misconfigured { .. }
-                | CheckResult::Unavailable {
-                    reason: _,
-                    alternative: Some(_)
-                }
-        )
-    }
 }
 
 pub struct DependencyCheck {
     pub name: &'static str,
     pub category: Category,
-    pub purpose: &'static str,
-    pub alternatives: Vec<&'static str>,
     pub install_packages: HashMap<PackageManager, Vec<&'static str>>,
 }
 
@@ -107,8 +82,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "runc",
                 category: Category::Essential,
-                purpose: "OCI-compliant container runtime",
-                alternatives: vec!["crun"],
                 install_packages: create_install_map(&[
                     (&[PackageManager::Apt], &["runc"]),
                     (&[PackageManager::Dnf, PackageManager::Yum], &["runc"]),
@@ -125,8 +98,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "fuse-overlayfs",
                 category: Category::Essential,
-                purpose: "FUSE-based overlay filesystem for rootless containers",
-                alternatives: vec!["native overlay (kernel 5.11+)", "VFS (slower)"],
                 install_packages: create_install_map(&[
                     (&[PackageManager::Apt], &["fuse-overlayfs"]),
                     (
@@ -145,8 +116,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "/dev/fuse",
                 category: Category::Essential,
-                purpose: "FUSE device for userspace filesystems",
-                alternatives: vec!["VFS storage (no FUSE needed)"],
                 install_packages: create_install_map(&[
                     (&[PackageManager::Apt], &["fuse3"]),
                     (&[PackageManager::Dnf, PackageManager::Yum], &["fuse3"]),
@@ -162,8 +131,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "fusermount3",
                 category: Category::Essential,
-                purpose: "FUSE mount/unmount utility (requires SUID)",
-                alternatives: vec![],
                 install_packages: create_install_map(&[
                     (&[PackageManager::Apt], &["fuse3"]),
                     (&[PackageManager::Dnf, PackageManager::Yum], &["fuse3"]),
@@ -179,8 +146,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "pasta",
                 category: Category::Recommended,
-                purpose: "High-performance userspace networking",
-                alternatives: vec!["slirp4netns"],
                 install_packages: create_install_map(&[
                     (&[PackageManager::Apt], &["passt"]),
                     (&[PackageManager::Dnf, PackageManager::Yum], &["passt"]),
@@ -195,8 +160,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "slirp4netns",
                 category: Category::Recommended,
-                purpose: "Userspace networking (fallback)",
-                alternatives: vec!["pasta"],
                 install_packages: create_install_map(&[
                     (&[PackageManager::Apt], &["slirp4netns"]),
                     (
@@ -216,8 +179,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "nsenter",
                 category: Category::Recommended,
-                purpose: "Enter container namespaces (for shell/exec)",
-                alternatives: vec![],
                 install_packages: create_install_map(&[
                     (&[PackageManager::Apt], &["util-linux"]),
                     (&[PackageManager::Dnf, PackageManager::Yum], &["util-linux"]),
@@ -234,8 +195,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "newuidmap",
                 category: Category::Recommended,
-                purpose: "UID mapping for rootless containers",
-                alternatives: vec!["single-UID mode (limited functionality)"],
                 install_packages: create_install_map(&[
                     (&[PackageManager::Apt], &["uidmap"]),
                     (
@@ -254,8 +213,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "user_namespaces",
                 category: Category::Essential,
-                purpose: "Kernel support for unprivileged user namespaces",
-                alternatives: vec!["run as root (not recommended)"],
                 install_packages: HashMap::new(),
             },
             Box::new(|_platform| check_user_namespaces()),
@@ -265,8 +222,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "/etc/subuid",
                 category: Category::Recommended,
-                purpose: "Subordinate UID ranges for user",
-                alternatives: vec!["single-UID mode"],
                 install_packages: HashMap::new(),
             },
             Box::new(|_platform| check_subuid()),
@@ -276,8 +231,6 @@ pub fn get_all_checks() -> Vec<(DependencyCheck, Box<dyn Fn(&Platform) -> CheckR
             DependencyCheck {
                 name: "/etc/subgid",
                 category: Category::Recommended,
-                purpose: "Subordinate GID ranges for user",
-                alternatives: vec!["single-GID mode"],
                 install_packages: HashMap::new(),
             },
             Box::new(|_platform| check_subgid()),
@@ -739,7 +692,6 @@ fn print_json_report(
         let category_str = match category {
             Category::Essential => "essential",
             Category::Recommended => "recommended",
-            Category::Optional => "optional",
         };
 
         checks_json.push(serde_json::json!({

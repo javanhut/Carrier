@@ -3066,7 +3066,9 @@ fn validate_container_path(path: &str, field: &str) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-pub(crate) fn parse_volume_spec(spec: &str) -> Result<(String, String, bool), Box<dyn std::error::Error>> {
+pub(crate) fn parse_volume_spec(
+    spec: &str,
+) -> Result<(String, String, bool), Box<dyn std::error::Error>> {
     let parts: Vec<&str> = spec.split(':').collect();
     if !(2..=3).contains(&parts.len()) || parts[0].is_empty() || parts[1].is_empty() {
         return Err(
@@ -3085,7 +3087,9 @@ pub(crate) fn parse_volume_spec(spec: &str) -> Result<(String, String, bool), Bo
 }
 
 /// Parse a port mapping specification (host_port:container_port or host_port:container_port/protocol)
-pub(crate) fn parse_port_spec(spec: &str) -> Result<(u16, u16, String), Box<dyn std::error::Error>> {
+pub(crate) fn parse_port_spec(
+    spec: &str,
+) -> Result<(u16, u16, String), Box<dyn std::error::Error>> {
     let (host, container) = spec.split_once(':').ok_or_else(|| {
         format!("Invalid port mapping '{spec}'; expected HOST_PORT:CONTAINER_PORT[/tcp]")
     })?;
@@ -4397,9 +4401,7 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
                                     #[cfg(not(target_os = "macos"))]
                                     let up = false;
                                     if up { status } else { "exited" }
-                                } else if status == "running"
-                                    || status.starts_with("Up")
-                                {
+                                } else if status == "running" || status.starts_with("Up") {
                                     // Query runc for actual state
                                     let runc_root_path = get_runc_root();
 
@@ -4564,7 +4566,14 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
                     } else {
                         c.2.clone()
                     };
-                    vec![c.0.clone(), c.1.clone(), cmd, c.3.clone(), c.4.clone(), name]
+                    vec![
+                        c.0.clone(),
+                        c.1.clone(),
+                        cmd,
+                        c.3.clone(),
+                        c.4.clone(),
+                        name,
+                    ]
                 })
                 .collect();
             tui_sections.push(super::tui::Section {

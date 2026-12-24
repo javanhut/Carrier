@@ -4,8 +4,8 @@
 //! commands.rs remains the non-TTY path for scripts/pipes.
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::style::{Attribute, Color as CColor, SetAttribute, SetForegroundColor};
 use ratatui::crossterm::Command;
+use ratatui::crossterm::style::{Attribute, Color as CColor, SetAttribute, SetForegroundColor};
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
@@ -142,7 +142,9 @@ pub fn render(sections: Vec<Section>) -> std::io::Result<()> {
                 2,
                 2,
                 section.empty_msg,
-                Style::new().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+                Style::new()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
             );
         }
 

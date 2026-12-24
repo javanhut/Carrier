@@ -74,7 +74,7 @@ impl StorageLayout {
     }
 }
 
-// Helper functions for working with the layout
+#[cfg(test)]
 impl StorageLayout {
     pub fn save_blob(
         &self,

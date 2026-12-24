@@ -2,7 +2,9 @@ mod layer;
 mod layout;
 mod overlay;
 
-pub use layer::{apply_layer_rootless, extract_layer_rootless};
+#[cfg(target_os = "macos")]
+pub use layer::apply_layer_rootless;
+pub use layer::extract_layer_rootless;
 pub use layout::{StorageLayout, atomic_write};
 pub use overlay::{ContainerStorage, StorageDriver, preflight_rootless_checks};
 
