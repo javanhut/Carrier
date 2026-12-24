@@ -44,6 +44,10 @@ run = ["cargo update"]
 desc = "Checks the formatting in the files"
 run = ["cargo fmt --check"]
 
+[commands.run]
+desc = "Builds, signs (macOS) and runs carrier: imlazy run -- <carrier args>"
+run = ["bash carrier.sh"]
+
 [commands.install]
 desc = "Installs the release build, signed with the Virtualization entitlement"
 run.darwin = [
