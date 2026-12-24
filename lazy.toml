@@ -45,7 +45,15 @@ desc = "Checks the formatting in the files"
 run = ["cargo fmt --check"]
 
 [commands.run]
-desc = "Builds, signs (macOS) and runs carrier: imlazy run -- <carrier args>"
+desc = "Runs a container with a fresh build: imlazy run -- ubuntu:24.04"
+run = ["bash carrier.sh run"]
+
+[commands.pull]
+desc = "Pulls an image with a fresh build: imlazy pull -- ubuntu:24.04"
+run = ["bash carrier.sh pull"]
+
+[commands.carrier]
+desc = "Runs any carrier command with a fresh build: imlazy carrier -- ps"
 run = ["bash carrier.sh"]
 
 [commands.install]

@@ -163,6 +163,7 @@ carrier run alpine cat /etc/os-release
 - Returns the container's exit code; 127 if the command is not found, 126 if it cannot be run
 - Only the container's output goes to stdout; download notices go to stderr unless `--verbose` is set
 - `-i` forwards your input; `-t` opens a terminal pane (Ctrl-Q ends the session)
+- A lone shell (`carrier run ubuntu`, `carrier run alpine sh`) gets a terminal pane without `-t`
 - Ctrl-C is passed to the container. If it keeps running, press Ctrl-C again to kill it
 - SIGTERM and SIGHUP are also passed on, and the container is killed if it is still running after 10 seconds
 

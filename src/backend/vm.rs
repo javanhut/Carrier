@@ -674,6 +674,13 @@ pub async fn run_in_vm(
         .unwrap_or_else(|e| fatal(&e.to_string()));
     let volumes = parse_volumes(&volumes).unwrap_or_else(|e| fatal(&e));
     let listeners = bind_ports(&ports).unwrap_or_else(|e| fatal(&e));
+    // Like `carrier sh`: a lone shell run from a terminal gets a terminal, or it
+    // would exit at once without a word. -i asks for plain stdin instead.
+    let on_terminal = {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    };
+    let shell_tty = !detach && !interactive && on_terminal;
     ensure_guest(); // self-install the embedded guest on first run
     if !is_provisioned() {
         eprintln!("carrier: VM not provisioned — run `carrier machine init` first");
@@ -681,7 +688,7 @@ pub async fn run_in_vm(
     }
     let bundle = new_run_bundle().unwrap_or_else(|e| fatal(&e));
     let args = match prepare_bundle(
-        &bundle, &image, &command, tty, detach, &volumes, &env, verbose,
+        &bundle, &image, &command, tty, shell_tty, detach, &volumes, &env, verbose,
     )
     .await
     {
@@ -695,6 +702,7 @@ pub async fn run_in_vm(
         drop(listeners); // the supervisor process binds its own
         start_detached(&bundle, &image, &args, name, &volumes, &ports);
     }
+    let tty = wants_terminal(&args, tty, shell_tty);
     let code = run_foreground(&bundle, &volumes, listeners, &image, interactive, tty);
     remove_tree(&bundle);
     // The VM is leaked + running; exiting the process tears it down.
@@ -1439,6 +1447,7 @@ async fn prepare_bundle(
     image: &str,
     command: &[String],
     tty: bool,
+    shell_tty: bool,
     detach: bool,
     volumes: &[Volume],
     extra_env: &[String],
@@ -1511,6 +1520,7 @@ async fn prepare_bundle(
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or("/");
+    let tty = wants_terminal(&args, tty, shell_tty);
     let config = bundle_config(&args, &env, cwd, tty, volume_mounts(bundle, volumes)?);
 
     atomic_write(&bundle.join("config.json"), config.as_bytes()).map_err(|e| e.to_string())?;
