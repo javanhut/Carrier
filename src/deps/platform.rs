@@ -61,10 +61,6 @@ impl PackageManager {
 }
 
 impl Platform {
-    pub fn is_linux(&self) -> bool {
-        matches!(self.os, Os::Linux)
-    }
-
     pub fn is_macos(&self) -> bool {
         matches!(self.os, Os::MacOS)
     }
@@ -107,17 +103,10 @@ pub fn detect_platform() -> Platform {
 }
 
 fn detect_os() -> Os {
-    #[cfg(target_os = "linux")]
-    {
-        Os::Linux
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Os::MacOS
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        Os::Unknown
+    match std::env::consts::OS {
+        "linux" => Os::Linux,
+        "macos" => Os::MacOS,
+        _ => Os::Unknown,
     }
 }
 

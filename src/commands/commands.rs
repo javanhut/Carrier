@@ -1,6 +1,8 @@
 use crate::cli::RegistryImage;
 use crate::storage::StorageLayout;
-use crate::storage::{ContainerStorage, extract_layer_rootless, generate_container_id};
+use crate::storage::{
+    ContainerStorage, atomic_write, extract_layer_rootless, generate_container_id,
+};
 use std::io::{self, Write};
 
 fn get_runc_root() -> String {
@@ -116,6 +118,34 @@ struct Platform {
     #[serde(rename = "os.features", default)]
     os_features: Option<Vec<String>>,
     variant: Option<String>,
+}
+
+fn validate_digest(digest: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .ok_or("Only sha256 image digests are supported")?;
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Malformed sha256 image digest".into());
+    }
+    Ok(())
+}
+
+fn validate_manifest(manifest: ManifestV2) -> Result<ManifestV2, Box<dyn std::error::Error>> {
+    if manifest.schema_version != 2 {
+        return Err(format!(
+            "Unsupported manifest schema version {}",
+            manifest.schema_version
+        )
+        .into());
+    }
+    if manifest.config.size < 0 || manifest.layers.iter().any(|layer| layer.size < 0) {
+        return Err("Manifest contains a negative blob size".into());
+    }
+    validate_digest(&manifest.config.digest)?;
+    for layer in &manifest.layers {
+        validate_digest(&layer.digest)?;
+    }
+    Ok(manifest)
 }
 
 pub async fn run_image(
@@ -335,16 +365,21 @@ pub async fn run_image(
     };
 
     // Parse manifest - handle both manifest list and single manifest
-    let manifest =
-        match parse_and_get_manifest(&manifest_json, &parsed_image, &token, platform.as_deref(), verbose)
-            .await
-        {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("Failed to parse manifest: {}", e);
-                return;
-            }
-        };
+    let manifest = match parse_and_get_manifest(
+        &manifest_json,
+        &parsed_image,
+        &token,
+        platform.as_deref(),
+        verbose,
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Failed to parse manifest: {}", e);
+            return;
+        }
+    };
 
     // Save the actual manifest (not the manifest list) as metadata
     // Calculate and cache total image size for faster listing
@@ -355,25 +390,29 @@ pub async fn run_image(
     };
 
     let metadata_path = storage.image_metadata_path(&parsed_image.image, &parsed_image.tag);
-    // Add cached_size to manifest JSON for faster listing
+    // Prepare metadata, but do not publish it until all layers are complete.
     let mut manifest_json_obj = serde_json::to_value(&manifest).unwrap_or(serde_json::Value::Null);
     if let serde_json::Value::Object(ref mut map) = manifest_json_obj {
         map.insert("cached_size".to_string(), serde_json::json!(cached_size));
     }
-    let manifest_to_save = serde_json::to_string(&manifest_json_obj).unwrap_or(manifest_json.clone());
-    if let Err(e) = std::fs::write(&metadata_path, &manifest_to_save) {
-        eprintln!("Warning: Failed to save manifest metadata: {}", e);
-    }
-
+    let manifest_to_save =
+        serde_json::to_string(&manifest_json_obj).unwrap_or(manifest_json.clone());
     // Download layers with progress using storage
     let layer_paths =
-        match download_layers_with_storage(&manifest, &parsed_image, &token, &storage, verbose).await {
+        match download_layers_with_storage(&manifest, &parsed_image, &token, &storage, verbose)
+            .await
+        {
             Ok(paths) => paths,
             Err(e) => {
                 eprintln!("Failed to download layers: {}", e);
                 return;
             }
         };
+
+    if let Err(e) = atomic_write(&metadata_path, manifest_to_save.as_bytes()) {
+        eprintln!("Failed to save image metadata: {}", e);
+        return;
+    }
 
     if verbose {
         println!("\nImage {} pulled successfully!", image_name);
@@ -603,31 +642,42 @@ pub async fn run_image_with_command(
     };
 
     // Parse manifest - handle both manifest list and single manifest
-    let manifest =
-        match parse_and_get_manifest(&manifest_json, &parsed_image, &token, platform.as_deref(), verbose)
-            .await
-        {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("Failed to parse manifest: {}", e);
-                return;
-            }
-        };
+    let manifest = match parse_and_get_manifest(
+        &manifest_json,
+        &parsed_image,
+        &token,
+        platform.as_deref(),
+        verbose,
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Failed to parse manifest: {}", e);
+            return;
+        }
+    };
 
-    // Save the actual manifest as metadata
+    // Prepare metadata, but publish it only after every layer is complete.
     let metadata_path = storage.image_metadata_path(&parsed_image.image, &parsed_image.tag);
     let manifest_to_save = serde_json::to_string(&manifest).unwrap_or(manifest_json.clone());
-    let _ = std::fs::write(&metadata_path, &manifest_to_save);
 
     // Download layers with progress using storage
     let layer_paths =
-        match download_layers_with_storage(&manifest, &parsed_image, &token, &storage, verbose).await {
+        match download_layers_with_storage(&manifest, &parsed_image, &token, &storage, verbose)
+            .await
+        {
             Ok(paths) => paths,
             Err(e) => {
                 eprintln!("Failed to download layers: {}", e);
                 return;
             }
         };
+
+    if let Err(e) = atomic_write(&metadata_path, manifest_to_save.as_bytes()) {
+        eprintln!("Failed to save image metadata: {}", e);
+        return;
+    }
 
     if verbose {
         println!("\nImage {} pulled successfully!", image_name);
@@ -717,18 +767,32 @@ async fn exec_elevated_container(
             ];
             nsenter_args.extend(command.clone());
 
-            let exit_code = spawn_with_pty("nsenter", &nsenter_args).unwrap_or_else(|_| {
-                // Fallback to regular execution
-                let mut child = exec_cmd
-                    .stdin(Stdio::inherit())
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit())
-                    .spawn()
-                    .expect("Failed to spawn nsenter");
-
-                let status = child.wait().expect("Failed to wait for child");
-                status.code().unwrap_or(1)
-            });
+            let exit_code = match spawn_with_pty("nsenter", &nsenter_args) {
+                Ok(code) => code,
+                Err(pty_error) => {
+                    // Fall back to regular stdio, preserving both failure
+                    // contexts if nsenter cannot be started or waited on.
+                    let mut child = exec_cmd
+                        .stdin(Stdio::inherit())
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit())
+                        .spawn()
+                        .map_err(|error| {
+                            format!(
+                                "PTY execution failed ({pty_error}); fallback spawn failed: {error}"
+                            )
+                        })?;
+                    child
+                        .wait()
+                        .map_err(|error| {
+                            format!(
+                                "PTY execution failed ({pty_error}); fallback wait failed: {error}"
+                            )
+                        })?
+                        .code()
+                        .unwrap_or(1)
+                }
+            };
 
             if exit_code != 0 {
                 return Err(format!("Command exited with code {}", exit_code).into());
@@ -911,7 +975,7 @@ pub async fn exec_in_container(
         // Process doesn't exist - update the metadata to reflect this
         let mut metadata_mut = metadata.clone();
         metadata_mut["status"] = serde_json::json!("exited");
-        let _ = std::fs::write(&metadata_path, metadata_mut.to_string());
+        let _ = atomic_write(&metadata_path, metadata_mut.to_string().as_bytes());
         let _ = std::fs::remove_file(&pid_file);
 
         return Err(format!(
@@ -1047,10 +1111,23 @@ pub async fn show_container_logs(
             "Following logs for container {} (press Ctrl+C to stop)...",
             short12(&full_container_id)
         );
+        let metadata_path = container_dir.join("metadata.json");
+        let has_exited = || {
+            std::fs::read_to_string(&metadata_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .is_none_or(|metadata| metadata["status"] == "exited")
+        };
         let mut reader = BufReader::new(file);
+        let mut exited = false;
         loop {
             let mut line = String::new();
             match reader.read_line(&mut line) {
+                Ok(0) if exited => break,
+                Ok(0) if has_exited() => {
+                    // Read once more: output may have landed before the exit.
+                    exited = true;
+                }
                 Ok(0) => {
                     // No new data; sleep briefly and retry
                     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1316,8 +1393,8 @@ fn show_container_details(
             };
 
             for line in &lines[start..] {
-                let display_line = if line.len() > 65 {
-                    format!("{}...", &line[..62])
+                let display_line = if line.chars().count() > 65 {
+                    format!("{}...", line.chars().take(62).collect::<String>())
                 } else {
                     line.to_string()
                 };
@@ -1547,7 +1624,9 @@ fn count_running_instances(
     Ok(count)
 }
 
-pub async fn pull_image(image_name: String, platform: Option<String>) {
+/// Pull an image. Unless `verbose`, stdout stays clean for the container's output
+/// and only an actual download is mentioned, on stderr.
+pub async fn pull_image(image_name: String, platform: Option<String>, verbose: bool) {
     // Initialize storage layout
     let storage = match StorageLayout::new() {
         Ok(s) => s,
@@ -1571,15 +1650,19 @@ pub async fn pull_image(image_name: String, platform: Option<String>) {
     };
 
     let registry = parsed_image.registry.as_deref().unwrap_or("docker.io");
-    println!("Pulling from {}", registry);
-    println!("Image: {}", parsed_image.image);
-    println!("Tag: {}", parsed_image.tag);
+    if verbose {
+        println!("Pulling from {}", registry);
+        println!("Image: {}", parsed_image.image);
+        println!("Tag: {}", parsed_image.tag);
+    }
 
     // Get auth token (try authenticated first, fall back to anonymous)
     let image_path = normalize_image_path(&parsed_image.image);
     let token = match get_authenticated_token(registry, &image_path).await {
         Ok(t) => {
-            println!("Successfully obtained auth token");
+            if verbose {
+                println!("Successfully obtained auth token");
+            }
             t
         }
         Err(e) => {
@@ -1591,7 +1674,9 @@ pub async fn pull_image(image_name: String, platform: Option<String>) {
     // Get manifest
     let manifest_json = match get_manifest_content(&parsed_image, &token).await {
         Ok(m) => {
-            println!("Successfully downloaded manifest");
+            if verbose {
+                println!("Successfully downloaded manifest");
+            }
             m
         }
         Err(e) => {
@@ -1601,17 +1686,21 @@ pub async fn pull_image(image_name: String, platform: Option<String>) {
     };
 
     // Parse manifest - handle both manifest list and single manifest
-    // Pull always shows verbose output since user explicitly requested pull
-    let manifest =
-        match parse_and_get_manifest(&manifest_json, &parsed_image, &token, platform.as_deref(), true)
-            .await
-        {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("Failed to parse manifest: {}", e);
-                return;
-            }
-        };
+    let manifest = match parse_and_get_manifest(
+        &manifest_json,
+        &parsed_image,
+        &token,
+        platform.as_deref(),
+        verbose,
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Failed to parse manifest: {}", e);
+            return;
+        }
+    };
 
     // Save the actual manifest (not the manifest list) as metadata
     // Calculate and cache total image size for faster listing
@@ -1627,24 +1716,33 @@ pub async fn pull_image(image_name: String, platform: Option<String>) {
     if let serde_json::Value::Object(ref mut map) = manifest_json_obj {
         map.insert("cached_size".to_string(), serde_json::json!(cached_size));
     }
-    let manifest_to_save = serde_json::to_string(&manifest_json_obj).unwrap_or(manifest_json.clone());
-    if let Err(e) = std::fs::write(&metadata_path, &manifest_to_save) {
-        eprintln!("Warning: Failed to save manifest metadata: {}", e);
+    let manifest_to_save =
+        serde_json::to_string(&manifest_json_obj).unwrap_or(manifest_json.clone());
+    let cached = |digest: &str| storage.layer_exists(digest) || storage.blob_exists(digest);
+    if !verbose && !manifest.layers.iter().all(|l| cached(&l.digest)) {
+        eprintln!("Pulling {}:{}...", parsed_image.image, parsed_image.tag);
     }
-
-    // Download layers with progress using storage - always verbose for explicit pull
-    if let Err(e) = download_layers_with_storage(&manifest, &parsed_image, &token, &storage, true).await {
+    if let Err(e) =
+        download_layers_with_storage(&manifest, &parsed_image, &token, &storage, verbose).await
+    {
         eprintln!("Failed to download layers: {}", e);
         return;
     }
 
-    println!("\nImage {} pulled successfully!", image_name);
-    println!(
-        "Stored in: {}",
-        storage
-            .image_metadata_path(&parsed_image.image, &parsed_image.tag)
-            .display()
-    );
+    if let Err(e) = atomic_write(&metadata_path, manifest_to_save.as_bytes()) {
+        eprintln!("Failed to save image metadata: {}", e);
+        return;
+    }
+
+    if verbose {
+        println!("\nImage {} pulled successfully!", image_name);
+        println!(
+            "Stored in: {}",
+            storage
+                .image_metadata_path(&parsed_image.image, &parsed_image.tag)
+                .display()
+        );
+    }
 }
 
 async fn get_manifest_content(
@@ -1687,18 +1785,27 @@ async fn parse_and_get_manifest(
         }
 
         // Determine desired platform
+        let host_arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            "x86" => "386",
+            "arm" => "arm",
+            other => other,
+        };
         let (want_os, want_arch) = platform
             .and_then(|p| p.split_once('/'))
             .map(|(os, arch)| (os.to_string(), arch.to_string()))
-            .unwrap_or_else(|| ("linux".to_string(), "amd64".to_string()));
+            .unwrap_or_else(|| ("linux".to_string(), host_arch.to_string()));
 
         // Find the desired platform (or first available)
         let selected_manifest = manifest_list
             .manifests
             .iter()
             .find(|m| m.platform.os == want_os && m.platform.architecture == want_arch)
-            .or_else(|| manifest_list.manifests.first())
-            .ok_or("No suitable manifest found in manifest list")?;
+            .ok_or_else(|| {
+                format!("Image does not provide requested platform {want_os}/{want_arch}")
+            })?;
+        validate_digest(&selected_manifest.digest)?;
 
         if verbose {
             println!(
@@ -1725,14 +1832,14 @@ async fn parse_and_get_manifest(
 
             let specific_manifest_json = response.text().await?;
             let manifest: ManifestV2 = serde_json::from_str(&specific_manifest_json)?;
-            Ok(manifest)
+            validate_manifest(manifest)
         } else {
             Err(format!("Registry not found").into())
         }
     } else {
         // Try to parse as direct manifest
         let manifest: ManifestV2 = serde_json::from_str(manifest_json)?;
-        Ok(manifest)
+        validate_manifest(manifest)
     }
 }
 
@@ -1765,7 +1872,8 @@ async fn download_layers_with_storage(
             registry_url, image_path, manifest.config.digest
         );
 
-        let blob_data = download_blob_with_progress(
+        let config_path = storage.blob_cache_path(&manifest.config.digest);
+        download_blob_with_progress(
             &client,
             &config_url,
             token,
@@ -1774,10 +1882,9 @@ async fn download_layers_with_storage(
             &multi_progress,
             "config",
             verbose,
+            &config_path,
         )
         .await?;
-
-        storage.save_blob(&manifest.config.digest, &blob_data)?;
     } else {
         if verbose {
             println!("Config already cached: {}", &manifest.config.digest[..12]);
@@ -1852,7 +1959,11 @@ async fn download_layers_with_storage(
 
                 let blob_url = format!("{}{}/blobs/{}", registry_url, image_path, layer_digest);
 
-                let blob_data = match download_blob_with_progress(
+                let clean_digest = layer_digest.replace(":", "_");
+                let blob_cache = storage_base
+                    .join("cache/blobs")
+                    .join(format!("{}.tar.gz", &clean_digest));
+                if let Err(e) = download_blob_with_progress(
                     &client,
                     &blob_url,
                     &token,
@@ -1861,23 +1972,11 @@ async fn download_layers_with_storage(
                     &mp,
                     &format!("layer {}/{}", index + 1, total_layers),
                     verbose_flag,
+                    &blob_cache,
                 )
                 .await
                 {
-                    Ok(data) => data,
-                    Err(e) => return Err(format!("Download failed: {}", e)),
-                };
-
-                // Save blob to cache - match StorageLayout::blob_cache_path format
-                let clean_digest = layer_digest.replace(":", "_");
-                let blob_cache = storage_base.join("cache/blobs").join(format!("{}.tar.gz", &clean_digest));
-                if let Some(parent) = blob_cache.parent() {
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        return Err(format!("Failed to create blob dir: {}", e));
-                    }
-                }
-                if let Err(e) = std::fs::write(&blob_cache, &blob_data) {
-                    return Err(format!("Failed to write blob: {}", e));
+                    return Err(format!("Download failed: {}", e));
                 }
 
                 Ok::<(usize, String, PathBuf), String>((index, layer_digest, blob_cache))
@@ -1920,7 +2019,10 @@ async fn download_layers_with_storage(
     if !layers_needing_extraction.is_empty() {
         let total_layers = manifest.layers.len();
         if verbose {
-            println!("Extracting {} layers in parallel...", layers_needing_extraction.len());
+            println!(
+                "Extracting {} layers in parallel...",
+                layers_needing_extraction.len()
+            );
         }
 
         let mut extraction_handles = Vec::new();
@@ -1947,11 +2049,7 @@ async fn download_layers_with_storage(
             match handle.await {
                 Ok(Ok((idx, _))) => {
                     if verbose {
-                        println!(
-                            "Extracted layer {}/{}",
-                            idx + 1,
-                            total_layers
-                        );
+                        println!("Extracted layer {}/{}", idx + 1, total_layers);
                     }
                 }
                 Ok(Err(e)) => {
@@ -1984,7 +2082,8 @@ async fn download_blob_with_progress(
     multi_progress: &MultiProgress,
     label: &str,
     verbose: bool,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    destination: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut attempt = 0;
     let max_attempts = 3;
     loop {
@@ -2031,43 +2130,101 @@ async fn download_blob_with_progress(
             }
         }
 
-        // Download with progress
-        let mut downloaded = Vec::new();
+        let parent = destination
+            .parent()
+            .ok_or("blob destination has no parent")?;
+        tokio::fs::create_dir_all(parent).await?;
+        let temporary = parent.join(format!(
+            ".{}.download-{}-{}",
+            destination
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("blob"),
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut file = tokio::fs::File::create(&temporary).await?;
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+        use tokio::io::AsyncWriteExt;
+        let mut downloaded = 0_u64;
         let mut stream = response.bytes_stream();
 
         use futures_util::StreamExt;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            downloaded.extend_from_slice(&chunk);
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    return Err(error.into());
+                }
+            };
+            downloaded = downloaded
+                .checked_add(chunk.len() as u64)
+                .ok_or("blob size overflow")?;
+            if expected_size > 0 && downloaded > expected_size {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return Err(format!("Blob exceeded declared size of {expected_size} bytes").into());
+            }
+            hasher.update(&chunk);
+            if let Err(error) = file.write_all(&chunk).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return Err(error.into());
+            }
             if let Some(ref pb) = pb {
                 pb.inc(chunk.len() as u64);
             }
         }
 
+        if let Err(error) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error.into());
+        }
+        if let Err(error) = file.sync_all().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error.into());
+        }
+        drop(file);
+
+        if expected_size > 0 && downloaded != expected_size {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(format!(
+                "Blob size mismatch: expected {expected_size}, received {downloaded}"
+            )
+            .into());
+        }
+
         // Verify digest if provided as sha256
         if let Some(hex_expected) = digest.strip_prefix("sha256:") {
-            let mut hasher = sha2::Sha256::new();
-            use sha2::Digest;
-            hasher.update(&downloaded);
             let actual = hasher.finalize();
             let actual_hex = hex::encode(actual);
             if actual_hex != hex_expected {
                 if let Some(ref pb) = pb {
-                    pb.finish_with_message(format!("[FAILED] digest mismatch for {}", &digest[..12]));
+                    pb.finish_with_message(format!(
+                        "[FAILED] digest mismatch for {}",
+                        &digest[..12]
+                    ));
                 }
                 attempt += 1;
                 if attempt >= max_attempts {
+                    let _ = tokio::fs::remove_file(&temporary).await;
                     return Err("Downloaded blob digest verification failed".into());
                 }
+                let _ = tokio::fs::remove_file(&temporary).await;
                 tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;
                 continue;
             }
         }
 
+        tokio::fs::rename(&temporary, destination).await?;
+
         if let Some(ref pb) = pb {
             pb.finish_with_message(format!("[OK] {} {}", label, &digest[..12]));
         }
-        return Ok(downloaded);
+        return Ok(());
     }
 }
 
@@ -2183,6 +2340,7 @@ async fn run_container_with_storage(
     storage_driver: Option<&str>,
     verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    validate_runtime_inputs(volumes, ports, extra_env)?;
     if verbose {
         println!(
             "\nStarting container from image {}...",
@@ -2194,10 +2352,16 @@ async fn run_container_with_storage(
     let _ = setup_carrier_cgroup_limits();
 
     // Generate container ID or use custom name
+    if let Some(custom_name) = name.as_deref() {
+        validate_container_name(custom_name)?;
+    }
     let container_id = match &name {
         Some(custom_name) => custom_name.clone(),
         None => generate_container_id(),
     };
+    if storage.container_path(&container_id).exists() {
+        return Err(format!("Container name or ID '{}' is already in use", container_id).into());
+    }
     if verbose {
         println!("Container ID: {}", container_id);
     }
@@ -2276,6 +2440,7 @@ async fn run_container_with_storage(
             }
         }
     }
+    validate_container_path(&working_dir, "Image working directory")?;
 
     // Apply command override if provided
     if let Some(override_cmd) = command_override.clone() {
@@ -2294,7 +2459,9 @@ async fn run_container_with_storage(
                     || command[0] == "bash")))
     {
         if verbose {
-            println!("No persistent command specified for detached container, using 'sleep infinity'");
+            println!(
+                "No persistent command specified for detached container, using 'sleep infinity'"
+            );
         }
         command = vec!["sleep".to_string(), "infinity".to_string()];
     }
@@ -2373,7 +2540,7 @@ async fn run_container_with_storage(
         if let Some(parent) = meta_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&meta_path, metadata_str).map_err(|e| e.to_string())?;
+        atomic_write(&meta_path, metadata_str.as_bytes()).map_err(|e| e.to_string())?;
         Ok(())
     });
 
@@ -2385,8 +2552,12 @@ async fn run_container_with_storage(
 
     // Wait for both to complete
     let (meta_result, dirs_result) = tokio::join!(meta_task, dirs_task);
-    meta_result.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-    dirs_result.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    meta_result
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    dirs_result
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
 
     // Execute in container environment with proper isolation
     if verbose {
@@ -2451,8 +2622,12 @@ async fn run_container_with_storage(
             wd_clone,
             !elevated,
             &volumes_clone,
-        ).map_err(|e| e.to_string())
-    }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
 
     if detach {
         // Detached mode: runc create + start
@@ -2638,7 +2813,11 @@ async fn run_container_with_storage(
         let result = exec_cmd.status();
 
         // If TTY allocation failed, retry without -t
-        if result.as_ref().map(|s| s.code() == Some(255)).unwrap_or(false) {
+        if result
+            .as_ref()
+            .map(|s| s.code() == Some(255))
+            .unwrap_or(false)
+        {
             eprintln!("Note: TTY allocation failed, falling back to non-TTY mode");
             let mut retry_cmd = Command::new(oci_runtime());
             retry_cmd
@@ -2686,7 +2865,7 @@ async fn run_container_with_storage(
 
     // Get exit code from exec
     let exit_code = match exec_result {
-        Ok(status) => status.code().unwrap_or(-1),
+        Ok(status) => process_exit_code(status),
         Err(e) => {
             let _ = Command::new(oci_runtime())
                 .arg("--root")
@@ -2737,7 +2916,7 @@ async fn run_container_with_storage(
         "storage_driver": storage_driver_str,
         "elevated": elevated
     });
-    std::fs::write(&container_meta_path, metadata.to_string())?;
+    atomic_write(&container_meta_path, metadata.to_string().as_bytes())?;
 
     if verbose {
         if exit_code == 0 {
@@ -2749,6 +2928,12 @@ async fn run_container_with_storage(
                 exit_code
             );
         }
+    }
+
+    // Match normal container-runtime CLI semantics so automation receives the
+    // command status from a foreground container.
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
 
     Ok(())
@@ -2766,6 +2951,33 @@ fn short12(s: &str) -> String {
     s.chars().take(12).collect::<String>()
 }
 
+fn process_exit_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
+}
+
+fn validate_container_name(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if name.is_empty() || name.len() > 128 {
+        return Err("Container name must contain between 1 and 128 characters".into());
+    }
+    if !name.chars().enumerate().all(|(index, ch)| {
+        ch.is_ascii_alphanumeric() || (index > 0 && matches!(ch, '_' | '.' | '-'))
+    }) {
+        return Err("Container name must start with an alphanumeric character and contain only alphanumerics, '_', '.', or '-'".into());
+    }
+    Ok(())
+}
+
+/// Cache for subuid/subgid mappings to avoid repeated file I/O
 use std::sync::OnceLock;
 
 /// OCI runtime binary: runc when it is installed, crun otherwise. crun takes
@@ -2815,7 +3027,10 @@ fn next_free_subid() -> u64 {
 static SUBID_CACHE: OnceLock<(Option<(u32, u32)>, Option<(u32, u32)>)> = OnceLock::new();
 
 /// Read subordinate UID/GID mappings from /etc/subuid or /etc/subgid (with caching)
-fn read_subid_mappings(file_path: &str, username: &str) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+fn read_subid_mappings(
+    file_path: &str,
+    username: &str,
+) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     use std::fs;
 
     let content = fs::read_to_string(file_path)?;
@@ -2890,34 +3105,120 @@ fn get_id_mappings(uid: u32, gid: u32) -> (Vec<serde_json::Value>, Vec<serde_jso
 }
 
 /// Parse a volume specification string (host_path:container_path[:ro])
-fn parse_volume_spec(spec: &str) -> Option<(String, String, bool)> {
+fn validate_container_path(path: &str, field: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let path = Path::new(path);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(format!("{field} must be an absolute container path without '..'").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_volume_spec(
+    spec: &str,
+) -> Result<(String, String, bool), Box<dyn std::error::Error>> {
     let parts: Vec<&str> = spec.split(':').collect();
-    if parts.len() < 2 {
-        return None;
+    if !(2..=3).contains(&parts.len()) || parts[0].is_empty() || parts[1].is_empty() {
+        return Err(
+            format!("Invalid volume '{spec}'; expected HOST_PATH:CONTAINER_PATH[:ro|rw]").into(),
+        );
     }
     let host_path = parts[0].to_string();
     let container_path = parts[1].to_string();
-    let readonly = parts.get(2).map(|&s| s == "ro").unwrap_or(false);
-    Some((host_path, container_path, readonly))
+    validate_container_path(&container_path, "Volume destination")?;
+    let readonly = match parts.get(2).copied().unwrap_or("rw") {
+        "ro" => true,
+        "rw" => false,
+        mode => return Err(format!("Invalid volume mode '{mode}'; expected 'ro' or 'rw'").into()),
+    };
+    Ok((host_path, container_path, readonly))
 }
 
 /// Parse a port mapping specification (host_port:container_port or host_port:container_port/protocol)
-fn parse_port_spec(spec: &str) -> Option<(u16, u16, String)> {
-    let parts: Vec<&str> = spec.split(':').collect();
-    if parts.len() != 2 {
-        return None;
+pub(crate) fn parse_port_spec(
+    spec: &str,
+) -> Result<(u16, u16, String), Box<dyn std::error::Error>> {
+    let (host, container) = spec.split_once(':').ok_or_else(|| {
+        format!("Invalid port mapping '{spec}'; expected HOST_PORT:CONTAINER_PORT[/tcp]")
+    })?;
+    if container.contains(':') {
+        return Err(format!("Invalid port mapping '{spec}'; too many ':' separators").into());
     }
-    let host_port: u16 = parts[0].parse().ok()?;
+    let host_port: u16 = host
+        .parse()
+        .map_err(|_| format!("Invalid host port in '{spec}'"))?;
 
     // Check for protocol specification (e.g., 80/tcp)
-    let (container_port, protocol) = if parts[1].contains('/') {
-        let port_proto: Vec<&str> = parts[1].split('/').collect();
-        (port_proto[0].parse().ok()?, port_proto.get(1).unwrap_or(&"tcp").to_string())
+    let (container_port, protocol) = if let Some((port, protocol)) = container.split_once('/') {
+        if protocol != "tcp" {
+            return Err(
+                format!("Unsupported port protocol '{protocol}'; only tcp is supported").into(),
+            );
+        }
+        (
+            port.parse()
+                .map_err(|_| format!("Invalid container port in '{spec}'"))?,
+            protocol.to_string(),
+        )
     } else {
-        (parts[1].parse().ok()?, "tcp".to_string())
+        (
+            container
+                .parse()
+                .map_err(|_| format!("Invalid container port in '{spec}'"))?,
+            "tcp".to_string(),
+        )
     };
+    if host_port == 0 || container_port == 0 {
+        return Err("Port zero is not valid for an explicit mapping".into());
+    }
+    Ok((host_port, container_port, protocol))
+}
 
-    Some((host_port, container_port, protocol))
+fn validate_environment_spec(spec: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let (key, _) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("Invalid environment value '{spec}'; expected KEY=VALUE"))?;
+    let mut chars = key.chars();
+    if !chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Err(format!("Invalid environment variable name '{key}'").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_runtime_inputs(
+    volumes: &[String],
+    ports: &[String],
+    env: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for volume in volumes {
+        let (source, _, _) = parse_volume_spec(volume)?;
+        let source = if Path::new(&source).is_absolute() {
+            PathBuf::from(source)
+        } else {
+            std::env::current_dir()?.join(source)
+        };
+        if !source.exists() {
+            return Err(format!("Volume source does not exist: {}", source.display()).into());
+        }
+    }
+    let mut host_ports = std::collections::HashSet::new();
+    for port in ports {
+        let (host, _, _) = parse_port_spec(port)?;
+        if !host_ports.insert(host) {
+            return Err(format!("Host port {host} is mapped more than once").into());
+        }
+    }
+    for variable in env {
+        validate_environment_spec(variable)?;
+    }
+    Ok(())
 }
 
 fn generate_oci_config(
@@ -2989,33 +3290,29 @@ fn generate_oci_config(
 
     // Add user-specified volume mounts
     for vol_spec in volumes {
-        if let Some((host_path, container_path, readonly)) = parse_volume_spec(vol_spec) {
-            // Resolve to absolute path
-            let abs_host_path = if host_path.starts_with('/') {
-                PathBuf::from(&host_path)
-            } else {
-                std::env::current_dir()?.join(&host_path)
-            };
+        let (host_path, container_path, readonly) = parse_volume_spec(vol_spec)?;
+        // Resolve to absolute path
+        let abs_host_path = if host_path.starts_with('/') {
+            PathBuf::from(&host_path)
+        } else {
+            std::env::current_dir()?.join(&host_path)
+        };
 
-            // Ensure host path exists
-            if !abs_host_path.exists() {
-                std::fs::create_dir_all(&abs_host_path)?;
-            }
+        let abs_host_path = abs_host_path.canonicalize()?;
 
-            let mut options = vec!["rbind".to_string()];
-            if readonly {
-                options.push("ro".to_string());
-            } else {
-                options.push("rw".to_string());
-            }
-
-            mounts.push(serde_json::json!({
-                "destination": container_path,
-                "type": "bind",
-                "source": abs_host_path.to_string_lossy(),
-                "options": options
-            }));
+        let mut options = vec!["rbind".to_string()];
+        if readonly {
+            options.push("ro".to_string());
+        } else {
+            options.push("rw".to_string());
         }
+
+        mounts.push(serde_json::json!({
+            "destination": container_path,
+            "type": "bind",
+            "source": abs_host_path.to_string_lossy(),
+            "options": options
+        }));
     }
 
     let config = serde_json::json!({
@@ -3050,10 +3347,12 @@ fn generate_oci_config(
         }
     });
 
-    std::fs::write(config_path, serde_json::to_string_pretty(&config)?)?;
+    atomic_write(
+        config_path,
+        serde_json::to_string_pretty(&config)?.as_bytes(),
+    )?;
     Ok(())
 }
-
 
 /// Set up network for an existing container if not already configured
 fn setup_container_network_if_needed(
@@ -3092,7 +3391,7 @@ fn setup_container_network_with_ports(
     let etc_dir = upper_dir.join("etc");
     std::fs::create_dir_all(&etc_dir)?;
     let resolv_conf = etc_dir.join("resolv.conf");
-    std::fs::write(&resolv_conf, "nameserver 8.8.8.8\nnameserver 8.8.4.4\n")?;
+    atomic_write(&resolv_conf, b"nameserver 8.8.8.8\nnameserver 8.8.4.4\n")?;
 
     // Start slirp4netns to provide userspace networking
     let network_pid_file = container_dir.join("network.pid");
@@ -3106,11 +3405,12 @@ fn setup_container_network_with_ports(
 
     // Add port forwards
     for port_spec in ports {
-        if let Some((host_port, container_port, _protocol)) = parse_port_spec(port_spec) {
-            // slirp4netns uses format: host_port:guest_port
-            slirp_cmd.arg("-p").arg(format!("{}:{}", host_port, container_port));
-            println!("Port mapping: {} -> {}", host_port, container_port);
-        }
+        let (host_port, container_port, _protocol) = parse_port_spec(port_spec)?;
+        // slirp4netns uses format: host_port:guest_port
+        slirp_cmd
+            .arg("-p")
+            .arg(format!("{}:{}", host_port, container_port));
+        println!("Port mapping: {} -> {}", host_port, container_port);
     }
 
     slirp_cmd
@@ -3124,10 +3424,12 @@ fn setup_container_network_with_ports(
         Ok(child) => {
             // Store the slirp4netns PID for cleanup
             let slirp_pid = child.id();
-            let _ = std::fs::write(&network_pid_file, slirp_pid.to_string());
+            let _ = atomic_write(&network_pid_file, slirp_pid.to_string().as_bytes());
         }
-        Err(_) => {
-            // Silent failure - slirp4netns not available, network will be limited but container can still run
+        Err(error) => {
+            eprintln!(
+                "Warning: failed to start slirp4netns: {error}; container networking is unavailable"
+            );
         }
     }
 
@@ -3534,11 +3836,152 @@ mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom, Write};
 
+    fn store_test_image(storage: &StorageLayout, image: &str, digests: &[&str]) -> String {
+        let descriptor = |digest: &&str| Descriptor {
+            media_type: "application/octet-stream".into(),
+            size: 1,
+            digest: digest.to_string(),
+        };
+        let manifest = serde_json::to_string(&ManifestV2 {
+            schema_version: 2,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            config: descriptor(&digests[0]),
+            layers: digests[1..].iter().map(descriptor).collect(),
+        })
+        .unwrap();
+        for digest in digests {
+            storage.save_blob(digest, b"blob").unwrap();
+            std::fs::create_dir_all(storage.image_layer_path(digest)).unwrap();
+        }
+        let path = storage.image_metadata_path(image, "latest");
+        atomic_write(&path, manifest.as_bytes()).unwrap();
+        manifest
+    }
+
+    #[test]
+    fn removing_image_keeps_layers_shared_with_other_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageLayout {
+            base: dir.path().to_path_buf(),
+        };
+        let one = store_test_image(&storage, "one", &["sha256:c1", "sha256:base", "sha256:l1"]);
+        let two = store_test_image(&storage, "two", &["sha256:c2", "sha256:base", "sha256:l2"]);
+
+        remove_image(&storage, "one", "latest", &one, false);
+        for digest in ["sha256:c1", "sha256:l1"] {
+            assert!(!storage.blob_exists(digest) && !storage.layer_exists(digest));
+        }
+        for digest in ["sha256:c2", "sha256:base", "sha256:l2"] {
+            assert!(storage.blob_exists(digest) && storage.layer_exists(digest));
+        }
+
+        // The last user of the shared layer takes it along.
+        remove_image(&storage, "two", "latest", &two, false);
+        assert!(!storage.blob_exists("sha256:base") && !storage.layer_exists("sha256:base"));
+    }
+
+    #[test]
+    fn removing_image_keeps_layers_when_another_manifest_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageLayout {
+            base: dir.path().to_path_buf(),
+        };
+        let one = store_test_image(&storage, "one", &["sha256:c1", "sha256:l1"]);
+        let broken = storage.image_metadata_path("broken", "latest");
+        atomic_write(&broken, b"not json").unwrap();
+
+        remove_image(&storage, "one", "latest", &one, false);
+        assert!(!storage.image_metadata_path("one", "latest").exists());
+        assert!(storage.blob_exists("sha256:l1"));
+    }
+
     #[test]
     fn test_normalize_image_path() {
         assert_eq!(normalize_image_path("alpine"), "library/alpine");
         assert_eq!(normalize_image_path("library/nginx"), "library/nginx");
         assert_eq!(normalize_image_path("myorg/myimg"), "myorg/myimg");
+    }
+
+    #[test]
+    fn manifest_validation_rejects_untrusted_descriptor_values() {
+        let descriptor = |digest: &str, size: i64| Descriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            size,
+            digest: digest.into(),
+        };
+        let valid_digest = format!("sha256:{}", "a".repeat(64));
+        let malformed = ManifestV2 {
+            schema_version: 2,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            config: descriptor(&valid_digest, 1),
+            layers: vec![descriptor("sha256:short", 1)],
+        };
+        assert!(validate_manifest(malformed).is_err());
+
+        let negative = ManifestV2 {
+            schema_version: 2,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            config: descriptor(&valid_digest, -1),
+            layers: vec![],
+        };
+        assert!(validate_manifest(negative).is_err());
+    }
+
+    #[test]
+    fn maps_child_exit_status_for_cli_propagation() {
+        let status = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .unwrap();
+        assert_eq!(process_exit_code(status), 7);
+    }
+
+    #[test]
+    fn validates_container_names_before_filesystem_use() {
+        for valid in ["web", "web-1", "api.prod_2"] {
+            assert!(validate_container_name(valid).is_ok());
+        }
+        for invalid in ["", "../escape", ".hidden", "name/child", "has space"] {
+            assert!(
+                validate_container_name(invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_volume_port_and_environment_specs() {
+        assert_eq!(
+            parse_volume_spec("./data:/srv/data:ro").unwrap(),
+            ("./data".into(), "/srv/data".into(), true)
+        );
+        assert!(parse_volume_spec("./data:relative").is_err());
+        assert!(parse_volume_spec("./data:/srv/../escape").is_err());
+        assert!(parse_volume_spec("./data:/srv:cached").is_err());
+
+        assert_eq!(
+            parse_port_spec("8080:80/tcp").unwrap(),
+            (8080, 80, "tcp".into())
+        );
+        for invalid in ["80", "0:80", "8080:0", "8080:80/udp", "a:80", "80:81:82"] {
+            assert!(parse_port_spec(invalid).is_err(), "accepted {invalid}");
+        }
+
+        for valid in ["KEY=value", "_PRIVATE=", "A1=two=parts"] {
+            assert!(validate_environment_spec(valid).is_ok());
+        }
+        for invalid in ["KEY", "1KEY=value", "BAD-NAME=value", "=value"] {
+            assert!(
+                validate_environment_spec(invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_host_port_mappings() {
+        let ports = vec!["8080:80".to_string(), "8080:8080".to_string()];
+        assert!(validate_runtime_inputs(&[], &ports, &[]).is_err());
     }
 
     #[test]
@@ -3718,6 +4161,11 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
     let show_images = !containers_only;
     let show_containers = !images_only;
 
+    // TTY: colored ratatui tables. Piped: the plain box output below.
+    use std::io::IsTerminal;
+    let fancy = std::io::stdout().is_terminal();
+    let mut tui_sections: Vec<super::tui::Section> = Vec::new();
+
     if show_images {
         // Collect all images first
         let mut images = Vec::new();
@@ -3785,8 +4233,35 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
             }
         }
 
-        // Print images in box format with fixed alignment
-        if !images.is_empty() || (show_images && !show_containers) {
+        // TTY: queue the colored ratatui section; piped: box format below.
+        if fancy {
+            if !images.is_empty() || !show_containers {
+                use ratatui::style::Color;
+                let rows = images
+                    .iter()
+                    .map(|(full_name, id, created, size)| {
+                        let (repository, tag) = match full_name.rfind('/') {
+                            Some(i) => (full_name[..i].to_string(), full_name[i + 1..].to_string()),
+                            None => (full_name.clone(), "latest".to_string()),
+                        };
+                        vec![repository, tag, id.clone(), created.clone(), size.clone()]
+                    })
+                    .collect();
+                tui_sections.push(super::tui::Section {
+                    title: "IMAGES",
+                    headers: &["REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE"],
+                    colors: &[
+                        Color::Cyan,
+                        Color::Green,
+                        Color::DarkGray,
+                        Color::DarkGray,
+                        Color::Yellow,
+                    ],
+                    rows,
+                    empty_msg: "No images found",
+                });
+            }
+        } else if !images.is_empty() || (show_images && !show_containers) {
             // Fixed column widths for consistent alignment
             const REPO_WIDTH: usize = 30;
             const TAG_WIDTH: usize = 10;
@@ -3911,7 +4386,7 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
             }
         }
 
-        if show_containers && show_images {
+        if !fancy && show_containers && show_images {
             println!(); // Spacing between sections
         }
     }
@@ -3962,10 +4437,22 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
                                     "Unknown".to_string()
                                 };
 
+                                // VM containers: the supervisor daemon owns the
+                                // status; host runc doesn't know them. Liveness =
+                                // its control socket still exists.
+                                #[cfg(target_os = "macos")]
+                                let vm_backend = metadata["backend"].as_str() == Some("macos-vm");
+                                #[cfg(not(target_os = "macos"))]
+                                let vm_backend = false;
                                 // Check if container is actually running using runc state
-                                let actual_status = if status == "running"
-                                    || status.starts_with("Up")
-                                {
+                                let actual_status = if vm_backend {
+                                    #[cfg(target_os = "macos")]
+                                    let up = status == "running"
+                                        && crate::backend::vm::is_running(&container_id);
+                                    #[cfg(not(target_os = "macos"))]
+                                    let up = false;
+                                    if up { status } else { "exited" }
+                                } else if status == "running" || status.starts_with("Up") {
                                     // Query runc for actual state
                                     let runc_root_path = get_runc_root();
 
@@ -4056,7 +4543,12 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
                                 let mut status_display = match actual_status {
                                     "created" => format!("Created"),
                                     "running" => format!("Up {}", created_display.clone()),
-                                    "exited" => format!("Exited (0) {}", created_display.clone()),
+                                    "exited" => match metadata["exit_code"].as_i64() {
+                                        Some(code) => {
+                                            format!("Exited ({}) {}", code, created_display)
+                                        }
+                                        None => format!("Exited {}", created_display),
+                                    },
                                     _ if actual_status.starts_with("Up") => {
                                         actual_status.to_string()
                                     }
@@ -4108,8 +4600,52 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
         // Sort by creation time (newest first)
         containers.sort_by(|a, b| b.7.cmp(&a.7));
 
-        // Print containers in box format with fixed alignment
-        if show_containers {
+        if fancy && show_containers {
+            use ratatui::style::Color;
+            let rows = containers
+                .iter()
+                .map(|c| {
+                    let name = if c.6.is_empty() {
+                        format!("car_{}", &c.0[..6.min(c.0.len())])
+                    } else {
+                        c.6.clone()
+                    };
+                    let cmd = if c.2.is_empty() {
+                        "-".to_string()
+                    } else if c.2.len() > 30 {
+                        format!("{}...", &c.2[..27])
+                    } else {
+                        c.2.clone()
+                    };
+                    vec![
+                        c.0.clone(),
+                        c.1.clone(),
+                        cmd,
+                        c.3.clone(),
+                        c.4.clone(),
+                        name,
+                    ]
+                })
+                .collect();
+            tui_sections.push(super::tui::Section {
+                title: "CONTAINERS",
+                headers: &["ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "NAMES"],
+                colors: &[
+                    Color::Yellow,
+                    Color::Cyan,
+                    Color::DarkGray,
+                    Color::DarkGray,
+                    Color::White, // STATUS re-colored per row (green Up / red Exited)
+                    Color::Magenta,
+                ],
+                rows,
+                empty_msg: if all {
+                    "No containers found"
+                } else {
+                    "No running containers (use -a to show all)"
+                },
+            });
+        } else if show_containers {
             // Fixed column widths - adjusted to match images total width of 91
             // Need 72 total column width for 6 columns (91 - 19 for separators/borders)
             const ID_WIDTH: usize = 12;
@@ -4117,12 +4653,26 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
             const CMD_WIDTH: usize = 9;
             const CREATED_WIDTH: usize = 12;
             const STATUS_WIDTH: usize = 11;
-            const NAME_WIDTH: usize = 8;
+            // NAMES never truncates: size to the longest name (generated names
+            // are "car_" + 6 id chars = 10).
+            #[allow(non_snake_case)]
+            let NAME_WIDTH: usize = containers
+                .iter()
+                .map(|c| {
+                    if c.6.is_empty() {
+                        4 + 6.min(c.0.len())
+                    } else {
+                        c.6.len()
+                    }
+                })
+                .max()
+                .unwrap_or(8)
+                .max("NAMES".len());
 
-            // Total: 12+20+9+12+11+8 = 72 columns
-            // Plus: 6 columns means 5 × " │ " = 15, plus "║ " and " ║" = 4
-            // Total = 72 + 19 = 91 (matches images)
-            const TOTAL_WIDTH: usize = 91;
+            // 6 columns means 5 × " │ " = 15, plus "║ " and " ║" = 4
+            #[allow(non_snake_case)]
+            let TOTAL_WIDTH: usize =
+                ID_WIDTH + IMAGE_WIDTH + CMD_WIDTH + CREATED_WIDTH + STATUS_WIDTH + NAME_WIDTH + 19;
 
             // Print top border
             println!("╔{}╗", "═".repeat(TOTAL_WIDTH - 2));
@@ -4211,14 +4761,7 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
                     };
 
                     let name_display = if name.is_empty() {
-                        let generated = format!("car_{}", &id[..6.min(id.len())]);
-                        if generated.len() > NAME_WIDTH {
-                            format!("{}...", &generated[..NAME_WIDTH - 3])
-                        } else {
-                            generated
-                        }
-                    } else if name.len() > NAME_WIDTH {
-                        format!("{}...", &name[..NAME_WIDTH - 3])
+                        format!("car_{}", &id[..6.min(id.len())])
                     } else {
                         name.clone()
                     };
@@ -4251,6 +4794,12 @@ pub async fn list_items(all: bool, images_only: bool, containers_only: bool) {
                     "═".repeat(NAME_WIDTH + 2)
                 );
             }
+        }
+    }
+
+    if !tui_sections.is_empty() {
+        if let Err(e) = super::tui::render(tui_sections) {
+            eprintln!("carrier: render failed: {e}");
         }
     }
 }
@@ -4316,6 +4865,12 @@ pub async fn remove_item(item: String, force: bool, interactive: bool) {
                 println!("Container removal cancelled.");
                 return;
             }
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Err(e) = crate::backend::vm::release_container(&container_path) {
+            eprintln!("Failed to remove container {}: {}", container_id, e);
+            return;
         }
 
         // Unmount overlay if it's mounted
@@ -4474,6 +5029,11 @@ pub async fn remove_all_stopped_containers(force: bool) {
 
         for (container_id, container_path) in containers_to_remove {
             let handle = tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "macos")]
+                if let Err(e) = crate::backend::vm::release_container(&container_path) {
+                    return Err((container_id, e));
+                }
+
                 // Unmount overlay if mounted
                 let merged_dir = container_path.join("merged");
                 if merged_dir.exists() {
@@ -4750,7 +5310,7 @@ pub async fn stop_container(
     metadata["stopped_at"] = serde_json::json!(chrono::Utc::now().to_rfc3339());
     metadata["exit_code"] = serde_json::json!(if force { 137 } else { 0 });
 
-    std::fs::write(&metadata_path, metadata.to_string())?;
+    atomic_write(&metadata_path, metadata.to_string().as_bytes())?;
 
     println!("Container {} stopped", short12(&full_container_id));
     Ok(())
@@ -5054,6 +5614,27 @@ fn find_image_by_id(
     Ok(None)
 }
 
+/// Config and layer digests referenced by every image in storage. Errors if any
+/// manifest can't be read, since its layers would otherwise look unused.
+fn referenced_digests(
+    storage: &StorageLayout,
+) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
+    let mut digests = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(storage.base.join("storage/overlay-images"))? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let manifest: ManifestV2 = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        digests.insert(manifest.config.digest);
+        digests.extend(manifest.layers.into_iter().map(|layer| layer.digest));
+    }
+    Ok(digests)
+}
+
 fn remove_image(
     storage: &StorageLayout,
     image: &str,
@@ -5114,8 +5695,22 @@ fn remove_image(
         return;
     }
 
-    // Remove layers (both extracted and cached blobs)
+    // This image's metadata is gone, so whatever is still referenced belongs to
+    // other images. If that can't be determined, leak blobs rather than break them.
+    let still_used = match referenced_digests(storage) {
+        Ok(digests) => digests,
+        Err(e) => {
+            eprintln!("Warning: keeping layers of {}:{}: {}", image, tag, e);
+            println!("Image {}:{} removed successfully", image, tag);
+            return;
+        }
+    };
+
+    // Remove unshared layers (both extracted and cached blobs)
     for digest in layers_to_remove {
+        if still_used.contains(&digest) {
+            continue;
+        }
         // Remove extracted layer
         let layer_path = storage.image_layer_path(&digest);
         if layer_path.exists() {
@@ -5164,10 +5759,20 @@ impl AuthConfig {
         let auth_path = get_auth_config_path()?;
         if let Some(parent) = auth_path.parent() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
         }
 
         let content = serde_json::to_string_pretty(self)?;
-        fs::write(auth_path, content)?;
+        atomic_write(&auth_path, content.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     }
 
@@ -5271,24 +5876,17 @@ async fn test_registry_credentials(
     let is_success = status.is_success();
     let status_code = status.as_u16();
 
-    if is_success || status_code == 401 {
-        // 401 might mean the scope/repo doesn't exist but auth worked
-        // We'll accept both success and certain auth errors as "credentials work"
+    if is_success {
         let body: serde_json::Value = response.json().await.unwrap_or_default();
 
         // Check if we got a token (success) or an auth error with proper format
         if body.get("token").is_some() || body.get("access_token").is_some() {
             Ok(())
-        } else if status_code == 401 {
-            // For 401, check if it's a proper auth response format
-            if body.get("errors").is_some() {
-                Ok(()) // Proper registry response, credentials format is correct
-            } else {
-                Err("Invalid credentials".into())
-            }
         } else {
-            Err("Authentication test failed".into())
+            Err("Registry accepted the request but returned no access token".into())
         }
+    } else if status_code == 401 || status_code == 403 {
+        Err("Invalid registry credentials".into())
     } else {
         Err(format!("Authentication failed with status: {}", status).into())
     }

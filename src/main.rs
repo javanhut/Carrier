@@ -23,6 +23,13 @@ use deps::run_doctor;
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    let global_verbose = cli.verbose > 0;
+    #[cfg(not(target_os = "macos"))]
+    let storage_driver = cli
+        .storage_driver
+        .and_then(|driver| driver.forced_name().map(str::to_owned));
+    #[cfg(target_os = "macos")]
+    let _ = cli.storage_driver;
 
     // Runtime layer gate: on macOS, runtime commands need the Linux VM backend.
     backend::guard(&cli.command);
@@ -42,12 +49,23 @@ async fn main() {
             verbose,
             command,
         } => {
-            // macOS has no native runtime — route to the bundled VM. ponytail:
-            // detach/name/volumes/ports/env aren't plumbed into the VM yet.
+            // macOS has no native runtime — route to the bundled VM.
             #[cfg(target_os = "macos")]
             {
-                let _ = (detach, name, elevated, volumes, ports, env, platform, verbose);
-                backend::run_in_vm(image, command, interactive, tty).await;
+                let _ = (elevated, platform);
+                backend::run_in_vm(
+                    image,
+                    command,
+                    interactive,
+                    tty,
+                    detach,
+                    name,
+                    volumes,
+                    ports,
+                    env,
+                    verbose || global_verbose,
+                )
+                .await;
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (interactive, tty);
@@ -62,8 +80,8 @@ async fn main() {
                     ports,
                     env,
                     platform,
-                    cli.storage_driver.clone(),
-                    verbose,
+                    storage_driver.clone(),
+                    verbose || global_verbose,
                 )
                 .await;
             } else {
@@ -77,8 +95,8 @@ async fn main() {
                     ports,
                     env,
                     platform,
-                    cli.storage_driver.clone(),
-                    verbose,
+                    storage_driver.clone(),
+                    verbose || global_verbose,
                 )
                 .await;
             }
@@ -102,7 +120,7 @@ async fn main() {
             }
         }
         Commands::Pull { image, platform } => {
-            pull_image(image, platform).await;
+            pull_image(image, platform, true).await;
         }
         Commands::Auth { username, registry } => {
             if let Err(e) = authenticate_registry(username, registry).await {
@@ -146,18 +164,48 @@ async fn main() {
             force,
             timeout,
         } => {
+            #[cfg(target_os = "macos")]
+            {
+                if let Err(e) = backend::vm::stop(&container, force, timeout) {
+                    eprintln!("Failed to stop container: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             if let Err(e) = stop_container(container, force, timeout).await {
                 eprintln!("Failed to stop container: {}", e);
                 std::process::exit(1);
             }
         }
         Commands::Shell { container, command } => {
+            #[cfg(target_os = "macos")]
+            {
+                match backend::vm::exec(&container, command, false) {
+                    Ok(code) => std::process::exit(code),
+                    Err(e) => {
+                        eprintln!("Failed to execute command: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             if let Err(e) = exec_in_container(container, command, false).await {
                 eprintln!("Failed to execute command: {}", e);
                 std::process::exit(1);
             }
         }
         Commands::Terminal { container, command } => {
+            #[cfg(target_os = "macos")]
+            {
+                match backend::vm::exec(&container, command, true) {
+                    Ok(code) => std::process::exit(code),
+                    Err(e) => {
+                        eprintln!("Failed to open terminal: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             if let Err(e) = exec_in_container(container, command, true).await {
                 eprintln!("Failed to open terminal: {}", e);
                 std::process::exit(1);
@@ -169,8 +217,17 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::Doctor { fix, json, all, dry_run, yes, verbose } => {
-            use deps::installer::{install_all, install_missing, print_install_summary, InstallOptions};
+        Commands::Doctor {
+            fix,
+            json,
+            all,
+            dry_run,
+            yes,
+            verbose,
+        } => {
+            use deps::installer::{
+                InstallOptions, install_all, install_missing, print_install_summary,
+            };
             use deps::platform::detect_platform;
 
             let platform = detect_platform();
@@ -178,7 +235,7 @@ async fn main() {
                 dry_run,
                 yes,
                 max_retries: 3,
-                verbose,
+                verbose: verbose || global_verbose,
             };
 
             if dry_run && !fix && !all {
@@ -221,6 +278,12 @@ async fn main() {
         }
         Commands::Machine { action } => {
             backend::machine(action);
+        }
+        Commands::VmDaemon { container } => {
+            #[cfg(target_os = "macos")]
+            backend::vm::daemon(container);
+            #[cfg(not(target_os = "macos"))]
+            let _ = container;
         }
     }
 }
